@@ -1,6 +1,7 @@
 #include "llama-kv-cache.h"
 #include "llama-model.h"
 
+#include <cstdio>
 #include <numeric>
 #include <string>
 #include <vector>
@@ -173,6 +174,29 @@ int main() {
         add(0, 5, 1);
         GGML_ASSERT(kv.seq_rm(0, 5, 6));
         GGML_ASSERT(kv.seq_pos_max(0) == 4);
+    }
+
+    // prepare() restores each stream's own head after a dry run and after a failed prepare
+    {
+        std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_LLAMA, llama_model_default_params())); init_model(*model, 1);
+        llama_kv_cache kv(*model, false, model->hparams, GGML_TYPE_F16, GGML_TYPE_F16, false, false, false, 16, 4, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
+        llama_batch_allocr ba(1);
+        auto make_ub = [&](std::initializer_list<llama_seq_id> ss, llama_pos p0, uint32_t n) {
+            llama_ubatch ub = ba.ubatch_reserve(n, (uint32_t) ss.size()); uint32_t s = 0;
+            for (llama_seq_id id : ss) { ub.seq_id_unq[s] = id; for (uint32_t i = 0; i < n; ++i) { ub.token[s*n + i] = 1; ub.pos[s*n + i] = p0 + i; ub.n_seq_id[s*n + i] = 1; ub.seq_id[s*n + i] = &ub.seq_id_unq[s]; } ++s; }
+            return ub;
+        };
+        auto setup = [&]() {
+            kv.clear(false);
+            auto put = [&](llama_seq_id s, llama_pos p0, uint32_t n) { const auto ub = make_ub({ s }, p0, n); const auto si = kv.find_slot(ub, true); GGML_ASSERT(!si.empty()); kv.apply_ubatch(si, ub); };
+            put(0, 0, 3); put(1, 0, 7); put(2, 0, 6); GGML_ASSERT(kv.seq_rm(2, 3, 4)); put(2, 6, 2); put(2, 8, 3); put(3, 0, 15);
+        };
+        const auto b2 = make_ub({ 2 }, 11, 1), b3 = make_ub({ 3 }, 15, 2);
+        setup(); GGML_ASSERT(kv.find_slot(b2, false).head() == 11);
+        const bool ok_dry  = !kv.prepare({ b2 }).empty()     && kv.find_slot(b2, false).head() == 11;
+        setup(); const bool ok_fail =  kv.prepare({ b2, b3 }).empty() && kv.find_slot(b2, false).head() == 11;
+        if (!ok_dry || !ok_fail) { fprintf(stderr, "prepare head restore failed: dry=%d fail=%d\n", ok_dry, ok_fail); }
+        GGML_ASSERT(ok_dry && ok_fail);
     }
 
     llama_backend_free();
