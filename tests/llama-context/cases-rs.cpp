@@ -587,6 +587,30 @@ struct case_rollback_cell_move : ctx_test {
             TLOG_INF("%s: %s: the rolled-back sequence matched (nmse %g)\n", __func__, tag.c_str(), diff.nmse());
         }
 
+        // idle seq refuses second partial rollback after unrelated {0,3} materializes its snapshot (with/without seq_cp fork)
+        for (int unified : { 1, 0 }) for (bool fork : { false, true }) {
+            ctx_opts o; o.n_ctx = 512; o.n_batch = 64; o.n_ubatch = 64; o.n_seq_max = 4; o.n_rs_seq = 4; o.kv_unified = unified;
+            auto ctx = mr.ctx(o), clean_b = mr.ctx(o), clean_a = mr.ctx(o);
+            if (!ctx || !clean_b || !clean_a) { return case_result::fail(); }
+            if (llama_n_rs_seq(ctx.get()) < 3) { return case_result::skip("n_rs_seq < 3"); }
+            for (llama_seq_id s = 0; s < 4; ++s) { CTX_REQUIRE(decode_gen(ctx.get(), n_vocab, s, 0, 10), "idle prefill"); }
+            CTX_REQUIRE(decode_gen(ctx.get(), n_vocab, 2, 10, 14) && llama_memory_seq_rm(llama_get_memory(ctx.get()), 2, 12, -1), "idle verify/rm");
+            std::vector<uint8_t> st_b, st_a, st_r; CTX_REQUIRE(get_seq_state(ctx.get(), 2, 0, st_b), "idle state before");
+            if (fork) { CTX_REQUIRE(llama_memory_seq_rm(llama_get_memory(ctx.get()), 3, -1, -1), "rm3"); llama_memory_seq_cp(llama_get_memory(ctx.get()), 2, 3, -1, -1); }
+            common_batch b(ctx.get()); b.add(gen_token(n_vocab, 0, 10), 10, 0, true); b.add(gen_token(n_vocab, fork ? 2 : 3, fork ? 12 : 10), fork ? 12 : 10, 3, true);
+            CTX_REQUIRE(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, b.get()) == 0 && !llama_memory_seq_rm(llama_get_memory(ctx.get()), 2, 11, -1), "idle stale rm");
+            const float * lc_ptr = llama_get_logits_ith(ctx.get(), 1); CTX_REQUIRE(lc_ptr != nullptr, "idle child logits");
+            std::vector<float> l_child(lc_ptr, lc_ptr + n_vocab); const llama_token t12 = gen_token(n_vocab, 2, 12);
+            CTX_REQUIRE(get_seq_state(ctx.get(), 2, 0, st_a) && llama_memory_seq_rm(llama_get_memory(ctx.get()), 2, -1, -1) && set_seq_state(ctx.get(), 2, 0, st_a) &&
+                        get_seq_state(ctx.get(), 2, 0, st_r) && st_b == st_a && st_a == st_r && set_seq_state(clean_b.get(), 2, 0, st_b) && set_seq_state(clean_a.get(), 2, 0, st_a), "idle state");
+            if (fork && !unified) {
+                llama_memory_seq_cp(llama_get_memory(clean_b.get()), 2, 3, -1, -1);
+                CTX_REQUIRE(decode_one(clean_b.get(), t12, 12, 3) && compare_logits(l_child.data(), llama_get_logits_ith(clean_b.get(), 0), n_vocab).nmse() <= 1e-6 && llama_memory_seq_rm(llama_get_memory(clean_b.get()), 3, -1, -1), "idle child");
+            }
+            CTX_REQUIRE(decode_one(clean_b.get(), t12, 12, 2) && decode_one(clean_a.get(), t12, 12, 2) &&
+                        compare_logits(llama_get_logits_ith(clean_a.get(), 0), llama_get_logits_ith(clean_b.get(), 0), n_vocab).nmse() <= 1e-6, "idle logits");
+        }
+
         return case_result::pass();
     }
 };
