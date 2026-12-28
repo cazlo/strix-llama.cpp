@@ -220,10 +220,13 @@ struct common_speculative_impl {
     // different observations:
     //   partial accept -> uncensored, we saw the exact stopping point: track it
     //   full accept    -> censored, a lower bound only: probe upward instead
+    // When concurrent MTP drafts share a ceiling below a slot's own want, a full
+    // accept holds the EMA; accepting through its own want still probes upward.
     // Backing off is averaged (gentle), probing is additive (faster), so the
     // controller recovers quickly when content turns predictable again.
     std::vector<float>   acc_ema;      // per-seq EMA of accepted tokens per draft
     std::vector<int32_t> n_last_draft; // per-seq size of the draft just issued
+    std::vector<int32_t> n_last_want;  // per-seq own adaptive want when ceiling is shared
     bool adaptive_n = false;           // enabled by --spec-draft-adaptive
 
     static constexpr float acc_ema_alpha  = 0.25f; // ~4-step memory
@@ -235,12 +238,15 @@ struct common_speculative_impl {
             return;
         }
         const int32_t n_drafted = n_last_draft[seq_id];
-        if (n_drafted > 0 && (int32_t) n_accepted >= n_drafted) {
+        const int32_t n_want    = n_last_want[seq_id] > 0 ? n_last_want[seq_id] : n_drafted;
+        if (n_drafted > 0 && n_drafted < n_want && (int32_t) n_accepted >= n_drafted) {
+            // shortened below own want and fully accepted: keep EMA
+        } else if (n_want > 0 && (int32_t) n_accepted >= n_want) {
             acc_ema[seq_id] += acc_ema_probe;   // censored: lower bound, probe up
         } else {
             acc_ema[seq_id] = (1.0f - acc_ema_alpha) * acc_ema[seq_id] + acc_ema_alpha * (float) n_accepted;
         }
-        n_last_draft[seq_id] = 0;
+        n_last_draft[seq_id] = n_last_want[seq_id] = 0;
     }
 
     // reset on a new prompt / reused server slot; never mid-generation, since
@@ -248,15 +254,16 @@ struct common_speculative_impl {
     void reset_acc_ema(llama_seq_id seq_id) {
         if (seq_id >= 0 && (size_t) seq_id < acc_ema.size()) {
             acc_ema[seq_id]      = acc_ema_init;
-            n_last_draft[seq_id] = 0;
+            n_last_draft[seq_id] = n_last_want[seq_id] = 0;
         }
     }
 
     // record the width a sequence was actually drafted at, when the caller had to
-    // override the per-sequence choice (see the DFlash/DSpark batch below)
-    void set_last_draft(llama_seq_id seq_id, int32_t n) {
+    // override the per-sequence choice (see DFlash/DSpark and MTP batches below)
+    void set_last_draft(llama_seq_id seq_id, int32_t n, int32_t n_want = 0) {
         if (seq_id >= 0 && (size_t) seq_id < n_last_draft.size()) {
             n_last_draft[seq_id] = n;
+            n_last_want[seq_id]  = n_want;
         }
     }
 
@@ -269,6 +276,7 @@ struct common_speculative_impl {
         const int32_t n      = std::max(std::max(1, n_min), std::min(n_cfg, n_want));
         acc_ema[seq_id]      = std::min(acc_ema[seq_id], (float) n_cfg); // do not let the probe run away
         n_last_draft[seq_id] = n;
+        n_last_want[seq_id]  = 0;
         return n;
     }
 
@@ -276,6 +284,7 @@ struct common_speculative_impl {
         // start optimistic so a predictable prefix is not throttled from step one
         acc_ema.assign(n_seq, acc_ema_init);
         n_last_draft.assign(n_seq, 0);
+        n_last_want.assign(n_seq, 0);
     }
 
     virtual ~common_speculative_impl() = default;
@@ -2175,6 +2184,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     // pending_h stays on the host: process() and accept() fetch it before the next target decode overwrites the rows
     bool    dev_rows    = false;
     int32_t n_batch_tgt = 0;
+    int32_t n_max_all   = 0; // widest configured drafter across all speculators
     std::vector<int32_t> verify_row0; // [n_seq] device row of the first verify row, see verify_h_rows
 
     common_speculative_impl_draft_mtp(const common_params_speculative & params, uint32_t n_seq)
@@ -2192,6 +2202,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         SPC_TRC("%s", "adding speculative implementation 'draft-mtp'\n");
         adaptive_n = this->params.adaptive;
+        n_max_all  = std::max(this->params.n_max, common_speculative_n_max(&params));
         SPC_TRC("- n_max=%d, n_min=%d, p_min=%.2f, mtp_pcum=%.2f, n_embd=%d, backend_sampling=%d\n", this->params.n_max, this->params.n_min, this->params.p_min, this->params.mtp_pcum, n_embd, (int) this->params.backend_sampling);
         SPC_TRC("- gpu_layers=%d, cache_k=%s, cache_v=%s, ctx_tgt=%s, ctx_dft=%s, devices=[%s]\n",
                 this->params.n_gpu_layers,
@@ -2545,6 +2556,23 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
         }
 
+        // Concurrent adaptive MTP drafts share a rounded mean ceiling, limited by positive rollback depth.
+        // Skip sharing on recurrent/hybrid targets with n_rs == 0, when 0 < n_rs < n_min, or when n_seq * (1 + n_max_all) > n_batch.
+        const int32_t n_rs = (int32_t) llama_n_rs_seq(params.ctx_tgt);
+        const auto * model_tgt = llama_get_model(params.ctx_tgt);
+        const bool is_rec = llama_model_is_recurrent(model_tgt) || llama_model_is_hybrid(model_tgt);
+        const bool fits = (int64_t) n_seq * ((int64_t) n_max_all + 1) <= (int64_t) llama_n_batch(params.ctx_tgt);
+        const bool share = adaptive_n && n_drafting > 1 && fits && (n_rs > 0 ? params.n_min <= n_rs : !is_rec);
+        int32_t n_draft_batch = params.n_max;
+        if (share) {
+            int64_t want_sum = 0;
+            for (llama_seq_id s = 0; s < (llama_seq_id) n_seq; ++s) {
+                if (drafting[s]) { want_sum += adaptive_n_draft(s, params.n_max, params.n_min); }
+            }
+            n_draft_batch = (int32_t) ((want_sum + n_drafting / 2) / n_drafting);
+            if (n_rs > 0) { n_draft_batch = std::min(n_draft_batch, n_rs); }
+        }
+
         int i = 0;
 
         while (n_drafting > 0) {
@@ -2584,7 +2612,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
                 // MTP drafts sequentially, so a shorter draft saves draft passes
                 // as well as target verification work.
-                const int32_t n_draft_eff = adaptive_n_draft(seq_id, params.n_max, params.n_min);
+                const int32_t n_draft_eff = share ? n_draft_batch : adaptive_n_draft(seq_id, params.n_max, params.n_min);
 
                 const llama_token id_sampled = common_sampler_sample(smpl, ctx_dft, i_last[seq_id], true);
                 const float * h_row = llama_get_embeddings_nextn_ith(ctx_dft, i_last[seq_id]);
@@ -2680,6 +2708,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
             if (dp.result->size() < (size_t) params.n_min) {
                 dp.result->clear();
+                if (share && dp.result_q) {
+                    dp.result_q->clear();
+                }
+            } else if (share) {
+                set_last_draft(seq_id, dp.n_max > 0 ? std::min(n_draft_batch, dp.n_max) : n_draft_batch, n_last_draft[seq_id]);
             }
         }
     }
