@@ -711,6 +711,8 @@ static void test_split(testing & t) {
         // ids that do not increase
         t.assert_equal(std::string("{2}{0}"),     split_ids({2, 0},       true));
         t.assert_equal(std::string("{1 2 3}{0}"), split_ids({1, 2, 3, 0}, true));
+        // cap participating sequences to n_ubatch
+        t.assert_equal(std::string("{0 1}{2}"),   split_ids({0, 1, 2},    false, 1, 2));
     });
 
     // the sequence ids of each ubatch of a batch of { seq_id, n_tokens }, with rollback snapshots for 3 tokens
