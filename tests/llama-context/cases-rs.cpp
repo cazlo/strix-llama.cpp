@@ -493,10 +493,7 @@ struct case_rollback_cell_move : ctx_test {
         constexpr uint32_t  n_verify   = 5;
         constexpr uint32_t  n_rollback = 3;
 
-        // order: the sequences decode their prefix in this order, which places them in the cells
-        // n_last: the last prefix ubatch of every sequence, a stale bound of n_last - 1 allows the rollback
-        // the split takes the verified sequence alone, then the two others, whose cells are not adjacent when
-        //   the first sequence did not get cell 0 (non-unified) or always (unified, the ids are not consecutive)
+        // The unified layout gathers 0 and 2 across cell 1. The non-unified layouts are controls.
         struct layout {
             int          kv_unified;
             llama_seq_id seq_verify;
@@ -536,12 +533,12 @@ struct case_rollback_cell_move : ctx_test {
             for (const llama_seq_id s : lt.order) {
                 ok = ok && decode_gen(ctx_roll.get(), n_vocab, s, 0, n_prefix - lt.n_last);
                 ok = ok && decode_gen(ctx_roll.get(), n_vocab, s, n_prefix - lt.n_last, n_prefix);
+                ok = ok && decode_gen(ctx_ref.get(),  n_vocab, s, 0, n_prefix - lt.n_last);
+                ok = ok && decode_gen(ctx_ref.get(),  n_vocab, s, n_prefix - lt.n_last, n_prefix);
             }
-            ok = ok && decode_gen(ctx_ref.get(), n_vocab, lt.seq_verify, 0, n_prefix - lt.n_last);
-            ok = ok && decode_gen(ctx_ref.get(), n_vocab, lt.seq_verify, n_prefix - lt.n_last, n_prefix);
             CTX_REQUIRE(ok, tag + ": the prefix decode failed");
 
-            // the reference verifies the same draft alone, so it rolls back to a snapshot of the same ubatch
+            // the reference verifies each sequence individually after the same three-slot prefill
             const auto decode_verify = [&](llama_context * ctx, bool others) {
                 common_batch batch(ctx);
                 for (uint32_t i = 0; i < n_verify; ++i) {
@@ -557,17 +554,19 @@ struct case_rollback_cell_move : ctx_test {
             };
             CTX_REQUIRE(decode_verify(ctx_roll.get(), true) && decode_verify(ctx_ref.get(), false),
                     tag + ": the verify batch decode failed");
+            for (llama_seq_id s = 0; s < 3; ++s) {
+                if (s != lt.seq_verify) {
+                    CTX_REQUIRE(decode_one(ctx_ref.get(), gen_token(n_vocab, s, n_prefix), n_prefix, s),
+                            tag + ": ref other");
+                }
+            }
 
             const llama_pos p0 = n_prefix + (llama_pos) (n_verify - n_rollback);
 
             CTX_REQUIRE(llama_memory_seq_rm(llama_get_memory(ctx_ref.get()), lt.seq_verify, p0, -1),
                     tag + ": the rollback of the reference was refused");
-
-            if (!llama_memory_seq_rm(llama_get_memory(ctx_roll.get()), lt.seq_verify, p0, -1)) {
-                CTX_REQUIRE(lt.kv_unified, tag + ": the rollback of the verified sequence was refused");
-                TLOG_INF("%s: %s: the rollback was refused, the snapshots of the moved sequence are gone\n", __func__, tag.c_str());
-                continue;
-            }
+            CTX_REQUIRE(llama_memory_seq_rm(llama_get_memory(ctx_roll.get()), lt.seq_verify, p0, -1),
+                    tag + ": the rollback of the verified sequence was refused");
 
             const llama_token tok = gen_token(n_vocab, lt.seq_verify, p0);
             CTX_REQUIRE(decode_one(ctx_roll.get(), tok, p0, lt.seq_verify) && decode_one(ctx_ref.get(), tok, p0, lt.seq_verify),
