@@ -68,7 +68,8 @@ llama_memory_hybrid::llama_memory_hybrid(
 llama_memory_context_ptr llama_memory_hybrid::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
     // Use non-sequential split when KV cache is unified (needed for hellaswag/winogrande/multiple-choice)
     const bool unified = (mem_attn->get_n_stream() == 1);
-    for (bool single_seq : { false, true }) {
+    enum split_mode { SPLIT_GAPS, SPLIT_PLAIN, SPLIT_SINGLE };
+    for (int mode = (!unified && get_can_join_gaps()) ? SPLIT_GAPS : SPLIT_PLAIN; mode <= SPLIT_SINGLE; ++mode) {
         balloc.split_reset();
 
         // follow the recurrent pattern for creating the ubatch splits
@@ -86,7 +87,7 @@ llama_memory_context_ptr llama_memory_hybrid::init_batch(llama_batch_allocr & ba
                 //   so that the rollback snapshots remain valid
                 const uint32_t n_rs_seq = mem_recr->n_rs_seq;
 
-                ubatch = balloc.split_equal(n_ubatch, !unified, n_rs_seq > 0 ? n_rs_seq + 1 : 0, false, single_seq);
+                ubatch = balloc.split_equal(n_ubatch, !unified, n_rs_seq > 0 ? n_rs_seq + 1 : 0, false, mode == SPLIT_SINGLE, mode == SPLIT_GAPS);
             }
 
             if (ubatch.n_tokens == 0) {
@@ -108,7 +109,7 @@ llama_memory_context_ptr llama_memory_hybrid::init_batch(llama_batch_allocr & ba
             LLAMA_LOG_ERROR("%s: failed to prepare recurrent ubatches\n", __func__);
             return std::make_unique<llama_memory_hybrid_context>(LLAMA_MEMORY_STATUS_FAILED_PREPARE);
         }
-        if (moved_rs && !single_seq) { continue; }
+        if (moved_rs && mode < SPLIT_SINGLE) { continue; }
 
         // prepare the attention cache
         auto heads_attn = mem_attn->prepare(ubatches);

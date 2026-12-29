@@ -56,7 +56,8 @@ public:
 
     llama_memory_context_ptr init_update(llama_context * lctx, bool optimize) override;
 
-    bool get_can_shift() const override;
+    bool get_can_shift()     const override;
+    bool get_can_join_gaps() const override { return mem_attn->get_can_join_gaps(); }
 
     void clear(bool data) override;
 
@@ -119,6 +120,7 @@ public:
 
     llama_memory_status  get_status() const override;
     const llama_ubatch & get_ubatch() const override;
+    void set_reserve_odd(bool odd) override { ctx_attn->set_reserve_odd(odd); }
 
     //
     // llama_memory_hybrid_context

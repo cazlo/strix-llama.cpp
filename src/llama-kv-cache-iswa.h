@@ -28,7 +28,8 @@ public:
                llama_memory_t   mem_other,
         const layer_filter_cb & filter,
         const  layer_reuse_cb & reuse,
-        const  layer_share_cb & share);
+        const  layer_share_cb & share,
+                         bool   k_only = false);
 
     llama_kv_cache_iswa(
             const llama_model & model,
@@ -46,7 +47,8 @@ public:
                llama_memory_t   mem_other,
         const layer_filter_cb & filter,
         const  layer_reuse_cb & reuse,
-        const  layer_share_cb & share);
+        const  layer_share_cb & share,
+                         bool   k_only = false);
 
     ~llama_kv_cache_iswa() = default;
 
@@ -63,7 +65,8 @@ public:
 
     llama_memory_context_ptr init_update(llama_context * lctx, bool optimize) override;
 
-    bool get_can_shift() const override;
+    bool get_can_shift()     const override;
+    bool get_can_join_gaps() const override { return !k_only && kv_base->get_can_join_gaps(); }
 
     void clear(bool data) override;
 
@@ -92,6 +95,7 @@ public:
 
 private:
     const bool unified;
+    const bool k_only;
 
     std::unique_ptr<llama_kv_cache> kv_base;
     std::unique_ptr<llama_kv_cache> kv_swa;
@@ -132,6 +136,7 @@ public:
 
     llama_memory_status  get_status() const override;
     const llama_ubatch & get_ubatch() const override;
+    void set_reserve_odd(bool odd) override { ctx_base->set_reserve_odd(odd); ctx_swa->set_reserve_odd(odd); }
 
     //
     // llama_kv_cache_iswa_context specific API

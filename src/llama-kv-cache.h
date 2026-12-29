@@ -52,7 +52,9 @@ public:
         std::vector<llama_seq_id> strm; // [ns]
         std::vector<idx_vec_t>    idxs; // [ns]
 
-        uint32_t sd = 1; // step between the streams
+        uint32_t sd = 1; // step between the first two streams
+
+        bool has_odd_tail() const { return n_stream() == 3 && s0 + 2*sd != s1; }
 
         uint32_t head() const {
             GGML_ASSERT(idxs.size() == 1);
@@ -145,7 +147,8 @@ public:
 
     llama_memory_context_ptr init_update(llama_context * lctx, bool optimize) override;
 
-    bool get_can_shift() const override;
+    bool get_can_shift()     const override;
+    bool get_can_join_gaps() const override;
 
     void clear(bool data) override;
 
@@ -219,9 +222,9 @@ public:
     // padded length of the longest cell list of the slices; 0 if kv_rows are not used (multiple streams)
     uint32_t get_n_kv_rows(const llama_ubatch & ubatch) const;
 
-    // get views of the current state of the cache
-    ggml_tensor * get_k(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const;
-    ggml_tensor * get_v(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const;
+    // get views of the current state of the cache (run: -1 = all, 0 = first 2 streams, 1 = odd 3rd stream)
+    ggml_tensor * get_k(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo, int32_t run = -1) const;
+    ggml_tensor * get_v(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo, int32_t run = -1) const;
 
     // zero the K rows (and the V rows when V is stored row-major) [r0, r1) of stream strm in
     // every layer, including the layers of the caches that mirror these cells (sharers).
@@ -450,6 +453,7 @@ public:
 
     llama_memory_status  get_status() const override;
     const llama_ubatch & get_ubatch() const override;
+    void set_reserve_odd(bool odd) override;
 
     //
     // llama_kv_cache_context specific API
@@ -461,9 +465,11 @@ public:
     ggml_type type_k() const;
     ggml_type type_v() const;
 
+    bool has_odd_tail() const { return sinfos[i_cur].has_odd_tail(); }
+
     // get views of the current state of the cache
-    ggml_tensor * get_k(ggml_context * ctx, int32_t il) const;
-    ggml_tensor * get_v(ggml_context * ctx, int32_t il) const;
+    ggml_tensor * get_k(ggml_context * ctx, int32_t il, int32_t run = -1) const;
+    ggml_tensor * get_v(ggml_context * ctx, int32_t il, int32_t run = -1) const;
 
     ggml_tensor * get_k_scale(int32_t il) const;
     ggml_tensor * get_v_scale(int32_t il) const;

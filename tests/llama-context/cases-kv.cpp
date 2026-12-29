@@ -8,9 +8,11 @@
 #include "common.h"
 
 #include "../../src/llama-ext.h" // llama_model_set_attn_rot, llama_arch_from_string
+#include "../../src/llama-memory.h"
 
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
 #include <fstream>
 #include <functional>
 #include <iterator>
@@ -820,6 +822,64 @@ struct case_comp_padding : ctx_test {
     }
 };
 
+// split-stream gaps ({0,2},{0,3},{1,3},{0,2,3},{0,1,3}) run in 1 ubatch and match neighbours bit-for-bit
+struct case_stream_gaps : ctx_test {
+    const char * name() const override { return "stream_gaps"; }
+    const char * description() const override { return "split streams with gaps run in 1 ubatch and match neighbours bit-for-bit"; }
+    std::string skip_reason(model_run & mr) const override { return arch_reserves_single_seq(mr.model) ? "multi-seq re-reserves" : ""; }
+    case_result run(model_run & mr) const override {
+        const int nv = llama_vocab_n_tokens(llama_model_get_vocab(mr.model)); constexpr int lp[4] = { 36, 40, 32, 34 };
+        ctx_opts o; o.n_ctx = 1024; o.n_batch = 256; o.n_ubatch = 256; o.n_seq_max = 4; o.n_rs_seq = 8; o.kv_unified = 0;
+        auto cg = mr.ctx(o), cn = mr.ctx(o); if (!cg || !cn) { return case_result::fail(); }
+        auto * mem = llama_get_memory(cg.get()); if (!mem || !mem->get_can_join_gaps()) { return case_result::skip("memory does not join stream gaps"); }
+        char an[32] = {}; llama_model_meta_val_str(mr.model, "general.architecture", an, sizeof(an)); const bool want_r = std::strcmp(an, "llama4") != 0; int nub = 0, per_ub = 0;
+        auto cb = [](ggml_tensor * t, bool ask, void * p) { if (ask && t->op == GGML_OP_GET_ROWS && t->src[1] && !std::strcmp(t->src[1]->name, "inp_tokens")) { ++*static_cast<int *>(p); } return false; };
+        llama_set_eval_callback(cg.get(), cb, &nub); llama_set_eval_callback(cn.get(), cb, &nub);
+        using st_vec = std::vector<std::pair<llama_seq_id, int>>;
+        auto eval = [&](llama_context * c, const st_vec & st, const std::vector<llama_pos> & p0, uint32_t rows, std::vector<float> * out, bool sp = false) {
+            common_batch b(c); std::vector<int32_t> oids;
+            for (size_t a = 0; a < (sp ? 3u : st.size()); ++a) for (size_t j = 0; j < (sp ? 2u : (size_t) rows); ++j) {
+                const size_t k = sp ? j : a; const uint32_t r = (uint32_t) (sp ? a : j); const bool fl = sp ? ((r == 0 && k == 1) || (r == 1 && k == 0)) : (out != nullptr || r + 1 == rows);
+                if (fl) { oids.push_back((int32_t) (sp ? (r*2 + k) : (k*rows + r))); } b.add(gen_token(nv, (llama_seq_id) st[k].second, p0[k] + (llama_pos) r), p0[k] + (llama_pos) r, st[k].first, fl);
+            }
+            if (llama_process(c, LLAMA_PROCESS_TYPE_DECODE, b.get()) != 0) { return false; } if (!out) { return true; }
+            llama_synchronize(c); out->resize(oids.size() * (size_t) nv);
+            for (size_t i = 0; i < oids.size(); ++i) { const float * l = llama_get_logits_ith(c, oids[i]); if (!l) { return false; } std::memcpy(out->data() + i*(size_t) nv, l, (size_t) nv*sizeof(float)); } return true;
+        };
+        auto ver = [&](const st_vec & gs, const st_vec & ns, const std::vector<llama_pos> & p0, uint32_t rows, int wr, const char * lbl, bool sp = false) -> std::string {
+            const int32_t rg0 = llama_perf_context(cg.get()).n_reused, rn0 = llama_perf_context(cn.get()).n_reused; std::vector<float> lg, ln;
+            nub = 0; if (!eval(cg.get(), gs, p0, rows, &lg, sp)) { return std::string(lbl) + ": gap"; } const int ubg = nub;
+            nub = 0; if (!eval(cn.get(), ns, p0, rows, &ln, sp)) { return std::string(lbl) + ": nbr"; } const int ubn = nub;
+            if (per_ub <= 0 || ubg != per_ub || ubn != per_ub) { return std::string(lbl) + ": ub"; }
+            const int32_t drg = llama_perf_context(cg.get()).n_reused - rg0, drn = llama_perf_context(cn.get()).n_reused - rn0;
+            if ((wr == 0 && drg != 0) || (wr > 0 && (drg != drn || (want_r && drg <= 0)))) { return std::string(lbl) + ": reuse"; }
+            if (std::memcmp(lg.data(), ln.data(), lg.size() * sizeof(float)) == 0) { return ""; }
+            logits_diff d; d.add(lg.data(), ln.data(), lg.size()); return std::string(lbl) + ": diff=" + std::to_string(d.diff_max);
+        };
+        st_vec gst, nst; std::vector<llama_pos> p0; std::string e;
+        auto setup = [&](const std::vector<llama_seq_id> & gs) {
+            llama_memory_clear(llama_get_memory(cg.get()), true); llama_memory_clear(llama_get_memory(cn.get()), true); gst.clear(); nst.clear(); p0.clear();
+            for (int s = 0; s < 4; ++s) { nub = 0; if (!eval(cg.get(), {{ (llama_seq_id) s, s }}, { 0 }, lp[s], nullptr)) { return false; } if (!per_ub) { per_ub = nub; } }
+            for (size_t k = 0; k < gs.size(); ++k) { if (!eval(cn.get(), {{ (llama_seq_id) k, (int) gs[k] }}, { 0 }, lp[gs[k]], nullptr)) { return false; } gst.push_back({ gs[k], (int) gs[k] }); nst.push_back({ (llama_seq_id) k, (int) gs[k] }); p0.push_back(lp[gs[k]]); } return true;
+        };
+        CTX_REQUIRE(setup({ 0, 2 }) && (e = ver(gst, nst, p0, 3, -1, "sparse", true)).empty(), e.empty() ? "sparse" : e);
+        for (const std::vector<llama_seq_id> & gs : { std::vector<llama_seq_id>{0, 2}, {0, 3}, {1, 3}, {0, 2, 3}, {0, 1, 3} })
+            CTX_REQUIRE(setup(gs) && (e = ver(gst, nst, p0, 4, -1, "set")).empty(), e.empty() ? "setup" : e);
+        const bool can_rm = !mr.is_recurrent() || llama_n_rs_seq(cg.get()) >= 3;
+        for (int step = 0; step < 3; ++step) {
+            for (size_t k = 0; k < 3; ++k) { CTX_REQUIRE(!can_rm || (llama_memory_seq_rm(llama_get_memory(cg.get()), gst[k].first, p0[k] + 2, -1) && llama_memory_seq_rm(llama_get_memory(cn.get()), (llama_seq_id) k, p0[k] + 2, -1)), "rm"); p0[k] += can_rm ? 2 : 4; }
+            CTX_REQUIRE((e = ver(gst, nst, p0, 4, step >= 1 ? 1 : -1, "reuse")).empty(), e);
+        }
+        for (llama_pos & p : p0) { p += 4; }
+        CTX_REQUIRE(llama_memory_seq_rm(llama_get_memory(cg.get()), 2, -1, -1) && eval(cg.get(), {{2, 12}}, {0}, lp[2], nullptr) && (e = ver(gst, nst, p0, 4, -1, "post-erase")).empty() &&
+                    llama_memory_seq_rm(llama_get_memory(cn.get()), 1, -1, -1) && eval(cn.get(), {{1, 12}}, {0}, lp[2], nullptr), e.empty() ? "refill" : e);
+        const st_vec g023 = {{0, 0}, {2, 12}, {3, 3}}, n023 = {{0, 0}, {1, 12}, {2, 3}}; std::vector<llama_pos> p023 = { p0[0] + 4, lp[2], p0[2] + 4 }; std::vector<uint8_t> s3, s2;
+        CTX_REQUIRE((e = ver(g023, n023, p023, 4, 0, "switch")).empty() && get_seq_state(cg.get(), 3, 0, s3) && get_seq_state(cn.get(), 2, 0, s2) &&
+                    llama_memory_seq_rm(llama_get_memory(cg.get()), 3, -1, -1) && llama_memory_seq_rm(llama_get_memory(cn.get()), 2, -1, -1) && set_seq_state(cg.get(), 3, 0, s3) && set_seq_state(cn.get(), 2, 0, s2), e.empty() ? "state" : e);
+        for (llama_pos & p : p023) { p += 4; } CTX_REQUIRE((e = ver(g023, n023, p023, 1, -1, "post-state")).empty(), e); return case_result::pass();
+    }
+};
+
 std::vector<ctx_test_ptr> make_kv_cases() {
     std::vector<ctx_test_ptr> cases;
 
@@ -837,6 +897,7 @@ std::vector<ctx_test_ptr> make_kv_cases() {
     cases.push_back(std::make_unique<case_state_restore_fragmented>());
     cases.push_back(std::make_unique<case_noalloc>());
     cases.push_back(std::make_unique<case_comp_padding>());
+    cases.push_back(std::make_unique<case_stream_gaps>());
 
     return cases;
 }

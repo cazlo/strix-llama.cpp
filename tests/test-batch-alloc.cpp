@@ -750,6 +750,30 @@ static void test_split(testing & t) {
         t.assert_equal(std::string("{2 3 x4}{0 3 x16}{0 x4}"),     split_ids_rs({{2, 4}, {0, 20}, {3, 20}}, true,  false));
     });
 
+    t.test("split_equal_gaps", [&](testing & t) {
+        struct tc { std::vector<std::pair<llama_seq_id, int>> sp; uint32_t ub, tl; bool st, sg, gp; const char * ex; };
+        const std::vector<tc> cases = {
+            {{{0,1},{1,1},{3,1}}, 16,0,0,0,1, "{0 1 3:1}"}, {{{0,1},{2,1},{3,1}}, 16,0,0,0,1, "{0 2 3:1}"},
+            {{{0,1},{2,1},{5,1}}, 16,0,0,0,1, "{0 2 5:1}"}, {{{0,1},{1,1},{3,1},{4,1}}, 16,0,0,0,1, "{0 1:1}{3 4:1}"},
+            {{{0,4},{2,4}},        7,0,0,0,1, "{0:4}{2:4}"}, {{{2,1},{0,1}}, 16,0,0,0,1, "{2:1}{0:1}"},
+            {{{0,1},{2,4},{3,4}},  8,0,0,0,1, "{0:1}{2 3:4}"}, {{{0,1},{2,1},{1,9},{3,9}}, 8,0,0,0,1, "{0 1:1}{2 3:1}{1:8}{3:8}"},
+            {{{0,4},{2,4},{3,20}},16,0,0,0,1, "{0 2:4}{3:16}{3:4}"}, {{{1,4},{4,4},{2,4},{3,4}}, 32,4,1,0,0, "{1 2 3:4}{4:4}"},
+            {{{0,10},{1,4},{2,10}},32,4,0,0,1,"{0 1 2:4}{0:6}{2:6}"}, {{{1,4},{2,1},{3,1}}, 32,4,0,1,0, "{1:4}{2:1}{3:1}"},
+        };
+        for (const auto & c : cases) {
+            batch_builder bb(2, nullptr, 8); for (const auto & [s, n] : c.sp) { for (int i = 0; i < n; ++i) { bb.add(i, {s}, true); } }
+            llama_batch_allocr ba(1); GGML_ASSERT(ba.init(bb.b, vocab, false)); std::string res;
+            for (auto ub = ba.split_equal(c.ub, true, c.tl, c.st, c.sg, c.gp); ub.n_tokens; ub = ba.split_equal(c.ub, true, c.tl, c.st, c.sg, c.gp)) {
+                res += "{"; for (uint32_t s = 0; s < ub.n_seqs; ++s) { res += (s ? " " : "") + std::to_string(ub.seq_id[s*ub.n_seq_tokens][0]); }
+                res += ":" + std::to_string(ub.n_seq_tokens) + "}";
+            }
+            t.assert_equal(std::string(c.ex), res);
+        }
+        batch_builder bb(2, nullptr, 8); bb.add(0,{0},false); bb.add(0,{2},true); bb.add(1,{0},true); bb.add(1,{2},false); bb.add(2,{0},false); bb.add(2,{2},false);
+        llama_batch_allocr ba(1); GGML_ASSERT(ba.init(bb.b, vocab, false)); const auto ub = ba.split_equal(16, true, 0, false, false, true); const auto & oi = ba.get_out_ids();
+        t.assert_true(ub.n_seqs == 2 && ub.n_seq_tokens == 3 && !ub.output[0] && ub.output[1] && !ub.output[2] && ub.output[3] && !ub.output[4] && !ub.output[5] && oi.size() == 2 && oi[0] == 2 && oi[1] == 1);
+    });
+
     t.test("split_equal_coupled", [&](testing & t) {
         batch_builder bb;
         bb.add(0, {0, 1}, false);

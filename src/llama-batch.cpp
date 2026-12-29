@@ -733,7 +733,7 @@ llama_seq_id llama_batch_allocr::pending_seq_stride() const {
     return stride == 0 ? 1 : stride;
 }
 
-llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential, uint32_t n_keep_tail, bool allow_stride, bool single_seq) {
+llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential, uint32_t n_keep_tail, bool allow_stride, bool single_seq, bool allow_gaps) {
     if (sequential && has_cpl) {
         LLAMA_LOG_ERROR("%s: sequential split is not supported when there are coupled sequences in the input batch (you may need to use the -kvu flag)\n", __func__);
 
@@ -746,9 +746,36 @@ llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential,
 
     // a stride is used only if it covers all the remaining sequences, so there are never more ubatches than without it
     // and only if the remaining tokens fit in one ubatch: long prompts fill their own ubatches, which is faster
-    const bool use_stride = sequential && allow_stride && get_n_tokens() - n_used <= n_ubatch;
+    const bool use_stride = sequential && allow_stride && !single_seq && get_n_tokens() - n_used <= n_ubatch;
 
     const llama_seq_id seq_stride = use_stride ? pending_seq_stride() : 1;
+
+    // allow_gaps joins a complete rising equal-width group of 2 or 3 seqs across gaps (in 1 or 2 strided runs),
+    // allowing at most one remaining sequence of a different width, and only on ubatch 0 when n_keep_tail > 0
+    bool use_gaps = false;
+    seq_set_t gap_seqs;
+    if (sequential && allow_gaps && !single_seq && seq_set_map.size() >= 2 && (n_keep_tail == 0 || n_used == 0)) {
+        seq_set_t seen;
+        uint32_t len0 = 0, n_gap = 0, n_after = 0;
+        llama_seq_id first = -1, last = -1;
+        bool closed = false, ok = true;
+        for (int32_t i = 0; i < batch.n_tokens; ++i) {
+            if (used[i] || seen.test(batch.seq_id[i][0])) { continue; }
+            const llama_seq_id seq_id = batch.seq_id[i][0];
+            seen.set(seq_id);
+            uint32_t n_tok = 0;
+            for (const int32_t idx : seq_set_map.at(seq_set[i])) { n_tok += !used[idx]; }
+            if (first < 0) {
+                first = last = seq_id; len0 = n_tok; n_gap = 1; gap_seqs.set(seq_id);
+            } else if (!closed && seq_id > last && n_tok == len0 && n_gap < 3 && (n_gap + 1)*len0 <= n_ubatch) {
+                gap_seqs.set(seq_id); last = seq_id; ++n_gap;
+            } else {
+                closed = true;
+                if (n_gap < 2 || n_tok == len0 || ++n_after > 1) { ok = false; break; }
+            }
+        }
+        use_gaps = ok && n_gap >= 2 && (last - first + 1 > (llama_seq_id) n_gap);
+    }
 
     // determine the non-overlapping sequence sets participating in this ubatch
     for (int32_t i = 0; i < batch.n_tokens; ++i) {
@@ -766,9 +793,11 @@ llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential,
             }
         }
 
-        // accept only increasing sequence ids with a constant step
+        // accept only increasing sequence ids with a constant step (or gap_seqs when use_gaps)
         if (sequential) {
-            add = add && (cur_seq_set.empty() || batch.seq_id[i][0] == last_seq_id + seq_stride);
+            add = add && (use_gaps
+                ? (gap_seqs.test(batch.seq_id[i][0]) && (cur_seq_set.empty() || batch.seq_id[i][0] > last_seq_id))
+                : (cur_seq_set.empty() || batch.seq_id[i][0] == last_seq_id + seq_stride));
         }
 
         if (add) {

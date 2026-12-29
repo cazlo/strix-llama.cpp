@@ -8,6 +8,7 @@
 #include "common.h"
 
 #include "../../src/llama-ext.h" // llama_arch_from_string
+#include "../../src/llama-memory.h"
 
 #include <algorithm>
 #include <cmath>
@@ -609,6 +610,31 @@ struct case_rollback_cell_move : ctx_test {
             CTX_REQUIRE(decode_one(clean_b.get(), t12, 12, 2) && decode_one(clean_a.get(), t12, 12, 2) &&
                         compare_logits(llama_get_logits_ith(clean_a.get(), 0), llama_get_logits_ith(clean_b.get(), 0), n_vocab).nmse() <= 1e-6, "idle logits");
         }
+        // gapped {0,2} moves idle seq 1: cross-call rollback refused; within-call retry protects {1:4,2:1,3:1} and 5-slot {1,4,2,3}
+        auto add_rows = [&](common_batch & b, llama_seq_id s, llama_pos p0, int n) { for (int r = 0; r < n; ++r) { b.add(gen_token(n_vocab, s, p0 + r), p0 + r, s, true); } };
+        for (const bool five : { false, true }) {
+            ctx_opts o; o.n_ctx = 640; o.n_batch = 64; o.n_ubatch = 32; o.n_seq_max = five ? 5 : 4; o.n_rs_seq = 3; o.kv_unified = 0;
+            auto ctx = mr.ctx(o), ref = mr.ctx(o); if (!ctx || !ref) { return case_result::fail(); }
+            if (llama_n_rs_seq(ctx.get()) < 3) { return case_result::skip("n_rs_seq < 3"); }
+            if (!five && !llama_get_memory(ctx.get())->get_can_join_gaps()) { continue; }
+            for (llama_seq_id s = 0; s < (llama_seq_id) o.n_seq_max; ++s) { CTX_REQUIRE(decode_gen(ctx.get(), n_vocab, s, 0, 12), "gap-rs prefill"); }
+            for (llama_seq_id s = 1; s <= (five ? 3 : 1); ++s) { CTX_REQUIRE(decode_gen(ref.get(), n_vocab, s, 0, 12), "gap-rs ref"); }
+            if (!five) { CTX_REQUIRE(decode_gen(ctx.get(), n_vocab, 1, 12, 16) && decode_gen(ref.get(), n_vocab, 1, 12, 16), "gap-rs prior4"); }
+            { common_batch b(ctx.get()); add_rows(b, 0, 12, 1); add_rows(b, 2, 12, 1); CTX_REQUIRE(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, b.get()) == 0, "gap-rs {0,2}"); }
+            if (!five) { CTX_REQUIRE(!llama_memory_seq_rm(llama_get_memory(ctx.get()), 1, 14, -1), "gap-rs cross-call refuse"); }
+            const llama_pos p1 = five ? 12 : 16; const llama_token tn = gen_token(n_vocab, 1, p1 + 2);
+            { common_batch b(ctx.get()); add_rows(b, 1, p1, 4); if (five) { add_rows(b, 4, 12, 4); } add_rows(b, 2, 13, five ? 4 : 1); add_rows(b, 3, 12, five ? 4 : 1);
+              CTX_REQUIRE(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, b.get()) == 0, "gap-rs verify"); }
+            { common_batch b(ref.get()); for (llama_seq_id s = 1; s <= (five ? 3 : 1); ++s) { add_rows(b, s, p1, 4); }
+              CTX_REQUIRE(llama_process(ref.get(), LLAMA_PROCESS_TYPE_DECODE, b.get()) == 0 && llama_memory_seq_rm(llama_get_memory(ctx.get()), 1, p1 + 2, -1) &&
+                        llama_memory_seq_rm(llama_get_memory(ref.get()), 1, p1 + 2, -1) && decode_one(ctx.get(), tn, p1 + 2, 1) && decode_one(ref.get(), tn, p1 + 2, 1) &&
+                        compare_logits(llama_get_logits_ith(ctx.get(), 0), llama_get_logits_ith(ref.get(), 0), n_vocab).nmse() <= 1e-4, "gap-rs rollback"); }
+        }
+        // 16 slots, ubatch 64, depth 7: odd-tail reservation covers growing 3x5..3x8 snapshot scans without realloc
+        { ctx_opts o; o.n_ctx = 1024; o.n_batch = 64; o.n_ubatch = 64; o.n_seq_max = 16; o.n_rs_seq = 7; o.kv_unified = 0; auto ctx = mr.ctx(o); if (!ctx) { return case_result::fail(); }
+          if (llama_get_memory(ctx.get())->get_can_join_gaps() && llama_n_rs_seq(ctx.get()) >= 7) {
+              llama_pos p = 4; for (llama_seq_id s : { 0, 1, 3 }) { CTX_REQUIRE(decode_gen(ctx.get(), n_vocab, s, 0, 4), "odd16 prefill"); }
+              for (int w : { 5, 6, 7, 8 }) { common_batch b(ctx.get()); for (llama_seq_id s : { 0, 1, 3 }) { add_rows(b, s, p, w); } CTX_REQUIRE(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, b.get()) == 0, "odd16 grow"); p += w; } } }
 
         return case_result::pass();
     }

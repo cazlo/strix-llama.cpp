@@ -241,6 +241,7 @@ llama_test(test-llama-archs NAME test-qwen4exp-split-rollback ARGS --split-rollb
 llama_test(test-llama-archs NAME test-qwen4exp-merged-weights ARGS --qwen4exp-merged -s 1234)
 llama_test(test-llama-archs NAME test-qwen35-merged-weights ARGS --qwen35-merged -s 1234)
 llama_test(test-llama-archs NAME test-seq-fork ARGS --seq-fork -s 1234)
+llama_test(test-llama-archs NAME test-dsv4-mtp-gaps ARGS --dsv4-mtp-gaps -s 1234)
 if (GGML_CPU AND (NOT WIN32 OR NOT BUILD_SHARED_LIBS))
     llama_build(test-fp8.cpp)
     set(FP8_MODEL_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-models-fp8")

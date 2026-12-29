@@ -57,6 +57,7 @@ public:
     llama_memory_context_ptr init_full() override;
 
     llama_memory_context_ptr init_update(llama_context * lctx, bool optimize) override;
+    bool get_can_join_gaps() const override { return false; }
 
     void clear(bool data) override;
 

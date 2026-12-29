@@ -176,7 +176,7 @@ int main() {
         GGML_ASSERT(kv.seq_pos_max(0) == 4);
     }
 
-    // prepare() restores each stream's own head after a dry run and after a failed prepare
+    // prepare() restores each stream's own head after a dry run and after a failed prepare; verify 1/2-run K/V views
     {
         std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_LLAMA, llama_model_default_params())); init_model(*model, 1);
         llama_kv_cache kv(*model, false, model->hparams, GGML_TYPE_F16, GGML_TYPE_F16, false, false, false, 16, 4, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
@@ -197,6 +197,13 @@ int main() {
         setup(); const bool ok_fail =  kv.prepare({ b2, b3 }).empty() && kv.find_slot(b2, false).head() == 11;
         if (!ok_dry || !ok_fail) { fprintf(stderr, "prepare head restore failed: dry=%d fail=%d\n", ok_dry, ok_fail); }
         GGML_ASSERT(ok_dry && ok_fail);
+        kv.clear(false); ggml_context_ptr gctx(ggml_init({ 16384, nullptr, true })); const size_t sb = ggml_row_size(GGML_TYPE_F16, 4 * 16);
+        auto chk = [&](std::initializer_list<llama_seq_id> ss, int32_t run, uint32_t ns, uint32_t s0, uint32_t sd) {
+            const auto ub = make_ub(ss, 0, 1); const auto si = kv.find_slot(ub, false); GGML_ASSERT(si.has_odd_tail() == (run >= 0));
+            for (ggml_tensor * t : { kv.get_k(gctx.get(), 0, 16, si, run), kv.get_v(gctx.get(), 0, 16, si, run) })
+                GGML_ASSERT(t->ne[3] == ns && t->nb[3] == sb*sd && (size_t) ((char *) t->data - (char *) t->view_src->data) == sb*s0);
+        };
+        chk({ 0, 2 }, -1, 2, 0, 2); chk({ 0, 1, 3 }, 0, 2, 0, 1); chk({ 0, 1, 3 }, 1, 1, 3, 1); chk({ 0, 2, 3 }, 0, 2, 0, 2);
     }
 
     llama_backend_free();

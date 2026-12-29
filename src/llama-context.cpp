@@ -1095,6 +1095,19 @@ void llama_context::sched_reserve() {
         reserve_qsa_routes(mctx.get(), n_tokens, range_ends);
     }
 
+    // reserve 2-run odd-tail split-stream layouts (and account for their peak in no_alloc sizing) before re-reserving dense pp
+    if (!cparams.training && memory && memory->get_can_join_gaps() && n_seqs >= 4 && n_tokens >= 3) {
+        const uint32_t n_tok_odd = (n_tokens / 3) * 3;
+        mctx->set_reserve_odd(true);
+        std::vector<size_t> odd_sz(model.no_alloc() ? backend_ptrs.size() : 0, 0);
+        const bool ok = graph_reserve(n_tok_odd, 3, std::min(n_tok_odd, cparams.n_outputs_max), mctx.get(),
+                model.no_alloc(), model.no_alloc() ? odd_sz.data() : nullptr);
+        if (ok && !model.no_alloc()) { reserve_token_ranges(mctx.get(), 3, n_tok_odd); }
+        mctx->set_reserve_odd(false);
+        if (!ok) { throw std::runtime_error("failed to allocate odd-tail buffers"); }
+        for (size_t i = 0; i < odd_sz.size(); ++i) { backend_buf_exp_size[i] = std::max(backend_buf_exp_size[i], odd_sz[i]); }
+    }
+
     // reserve again with pp graph to avoid ggml-alloc reallocations during inference
     {
         // TODO: the worst case graph is not always reached for `n_seqs > 1`
@@ -3341,6 +3354,11 @@ uint32_t llama_context::graph_max_nodes() const {
     // every sampler builds n_outputs_max_per_seq chains, see llm_graph_context::build_sampling
     for (const auto & [seq_id, sampler] : sampling.samplers) {
         res += llama_sampler_backend_n_nodes(sampler) * cparams.n_outputs_max_per_seq;
+    }
+
+    // 2-run split-stream attention adds ~13-20 nodes per layer on eligible caches with >=4 slots
+    if (!cparams.kv_unified && cparams.n_seq_max >= 4 && !model.hparams.is_mla() && model.hparams.n_rel_attn_bkts == 0) {
+        res += 32u * model.hparams.n_layer_all;
     }
 
     if (cparams.training) {

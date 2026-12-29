@@ -1485,6 +1485,32 @@ static bool check_causal_attn_toggle(
     return ok;
 }
 
+// DeepSeek V4 MTP uses a K-only iSWA cache; gapped triples on 4 split slots must split safely instead of aborting
+static int test_dsv4_mtp_gaps(const size_t seed, const float stdev) {
+    ggml_backend_load_all(); gguf_context_ptr meta = get_gguf_ctx(LLM_ARCH_DEEPSEEK4, true); gguf_set_val_u32(meta.get(), "deepseek4.block_count", 5);
+    const uint32_t ratios[] = { 0, 0, 4, 128, 0 }; gguf_set_arr_data(meta.get(), "deepseek4.attention.compress_ratios", GGUF_TYPE_UINT32, ratios, 5);
+    const std::string p0 = get_tmp_gguf_path(), p1 = get_tmp_gguf_path();
+    { llama_model_ptr m0 = get_model(meta.get(), nullptr, seed, stdev, {}); llama_model_save_to_file(m0.get(), p0.c_str()); }
+    ggml_context * ci = nullptr; gguf_context_ptr in(gguf_init_from_file(p0.c_str(), { false, &ci })); GGML_ASSERT(in && ci);
+    ggml_context_ptr ci_p(ci), ca(ggml_init({ 16 << 20, nullptr, false })); gguf_context_ptr out(gguf_init_empty());
+    gguf_set_kv(out.get(), in.get()); gguf_set_val_u32(out.get(), "deepseek4.nextn_predict_layers", 1);
+    for (int64_t i = 0; i < gguf_get_n_tensors(in.get()); ++i) { gguf_add_tensor(out.get(), ggml_get_tensor(ci, gguf_get_tensor_name(in.get(), i))); }
+    for (const auto & [nm, n0, n1] : std::vector<std::tuple<const char *, int64_t, int64_t>>{{"blk.4.nextn.eh_proj.weight",1024,512},{"blk.4.nextn.enorm.weight",512,0},{"blk.4.nextn.hnorm.weight",512,0}}) {
+        ggml_tensor * t = n1 ? ggml_new_tensor_2d(ca.get(), GGML_TYPE_F32, n0, n1) : ggml_new_tensor_1d(ca.get(), GGML_TYPE_F32, n0); ggml_set_name(t, nm); std::fill_n((float *) t->data, ggml_nelements(t), 0.01f); gguf_add_tensor(out.get(), t);
+    }
+    gguf_write_to_file(out.get(), p1.c_str(), false); std::remove(p0.c_str()); ggml_backend_dev_t devs[] = { nullptr };
+    llama_model_params mp = llama_model_default_params(); mp.devices = devs; mp.n_gpu_layers = 0; mp.use_extra_bufts = false; mp.load_mtp = true;
+    llama_model_ptr model(llama_model_load_from_file(p1.c_str(), mp)); std::remove(p1.c_str()); GGML_ASSERT(model);
+    llama_context_params cp = llama_context_default_params(); cp.n_ctx = 512; cp.n_batch = 64; cp.n_ubatch = 64; cp.n_seq_max = 4; cp.kv_unified = false; cp.ctx_type = LLAMA_CONTEXT_TYPE_MTP; cp.n_threads = cp.n_threads_batch = 4;
+    llama_context_ptr ctx(llama_init_from_model(model.get(), cp)); GGML_ASSERT(ctx); const std::vector<float> hid(llama_model_n_embd_out(model.get()), 0.125f);
+    llama_batch_ext_ptr batch(llama_batch_ext_init(ctx.get())); llama_pos pos[4] = {};
+    auto dec = [&](std::initializer_list<llama_seq_id> ss) {
+        llama_batch_ext_clear(batch.get()); for (llama_seq_id s : ss) { const llama_pos p = pos[s]++; const int i = llama_batch_ext_add_token(batch.get(), s, 10 + s + p); GGML_ASSERT(i >= 0 && llama_batch_ext_set_pos(batch.get(), i, &p) && llama_batch_ext_set_embd_state(batch.get(), i, { hid.data(), 1, hid.size() })); llama_batch_ext_set_output_logits(batch.get(), i, true); }
+        GGML_ASSERT(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0);
+    };
+    for (llama_seq_id s = 0; s < 4; ++s) { dec({ s }); } dec({ 0, 1, 3 }); dec({ 0, 2, 3 }); return 0;
+}
+
 // a qwen35 / qwen4exp file whose shared-input weights are merged as the upstream converter writes them gives the same logits
 static int test_merged_weights(const llm_arch arch, const char * arch_name, const size_t seed, const float stdev) {
     gguf_context_ptr meta = get_gguf_ctx(arch, true);
@@ -2699,6 +2725,7 @@ int main(int argc, char ** argv) {
     const char * target_backend = nullptr;
     bool hrx_devices = false;
     bool mtp_cache_only = false;
+    bool dsv4_mtp_gaps = false;
     bool qsa_streams = false;
     bool split_rollback = false;
     bool qwen4exp_merged = false;
@@ -2733,6 +2760,7 @@ int main(int argc, char ** argv) {
             }
         } else if (strcmp(argv[i], "--hrx-devices") == 0) {
             hrx_devices = true;
+        } else if (strcmp(argv[i], "--dsv4-mtp-gaps") == 0) { dsv4_mtp_gaps = true;
         } else if (strcmp(argv[i], "--mtp-cache-only") == 0) {
             mtp_cache_only = true;
         } else if (strcmp(argv[i], "--qsa-streams") == 0) {
@@ -2807,6 +2835,7 @@ int main(int argc, char ** argv) {
             ggml_backend_load_all();
             return test_hrx_devices();
         }
+        if (dsv4_mtp_gaps) { return test_dsv4_mtp_gaps(seed, stdev); }
         if (mtp_cache_only) {
             return test_mtp_cache_only(seed, stdev);
         }

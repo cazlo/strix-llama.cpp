@@ -3618,6 +3618,24 @@ static ggml_tensor * build_attn_scale_kv_output(
     return cur;
 }
 
+// split Q and mask at the odd 3rd stream (first 2 strided + final singleton) and concat in token order
+static ggml_tensor * build_attn_odd_tail(
+        const llm_graph_context & gctx, const llama_kv_cache_context * mctx,
+        ggml_tensor * q, ggml_tensor * kq_mask, ggml_tensor * sinks, ggml_tensor * v_mla,
+        float kq_scale, int il, bool causal_prefix, bool no_extra) {
+    GGML_ASSERT(no_extra && q->ne[3] == 1 && kq_mask != nullptr && kq_mask->ne[3] == 3 && q->ne[2] % 3 == 0);
+    ggml_context * ctx0 = gctx.ctx0;
+    const int64_t n_tps = q->ne[2] / 3;
+    auto run = [&](int32_t r, int64_t i0, int64_t n) {
+        ggml_tensor * qr = ggml_view_3d(ctx0, q, q->ne[0], q->ne[1], n_tps*n, q->nb[1], q->nb[2], q->nb[2]*n_tps*i0);
+        ggml_tensor * mr = ggml_view_4d(ctx0, kq_mask, kq_mask->ne[0], kq_mask->ne[1], kq_mask->ne[2], n,
+                kq_mask->nb[1], kq_mask->nb[2], kq_mask->nb[3], kq_mask->nb[3]*i0);
+        return gctx.build_attn_mha(qr, mctx->get_k(ctx0, il, r), mctx->get_v(ctx0, il, r),
+                nullptr, mr, nullptr, sinks, v_mla, 0, kq_scale, il, nullptr, 0, causal_prefix);
+    };
+    return ggml_concat(ctx0, run(0, 0, 2), run(1, 2, 1), 1);
+}
+
 ggml_tensor * llm_graph_context::build_attn(
         llm_graph_input_attn_kv * inp,
         ggml_tensor * wo,
@@ -3656,8 +3674,8 @@ ggml_tensor * llm_graph_context::build_attn(
     ggml_build_forward_expand(gf, k_cur);
 
     ggml_tensor * q = q_cur;
-    ggml_tensor * k;
-    ggml_tensor * v;
+    ggml_tensor * k = nullptr;
+    ggml_tensor * v = nullptr;
 
     if (cparams.training) {
         GGML_ASSERT(mctx_cur->get_n_kv() == n_tokens);
@@ -3673,14 +3691,18 @@ ggml_tensor * llm_graph_context::build_attn(
             ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il));
         }
 
-        k = mctx_cur->get_k(ctx0, il);
-        v = mctx_cur->get_v(ctx0, il);
+        if (!mctx_cur->has_odd_tail()) {
+            k = mctx_cur->get_k(ctx0, il);
+            v = mctx_cur->get_v(ctx0, il);
+        }
     }
 
     const auto & kq_mask = inp->self_attn_mask.raw;
     const auto & kv_rows = inp->self_attn_mask.rows;
 
-    ggml_tensor * cur = build_attn_mha(q, k, v, kq_b, kq_mask, kv_rows, sinks, v_mla, 0, kq_scale, il, nullptr, 0, inp->causal_prefix);
+    ggml_tensor * cur = (!cparams.training && mctx_cur->has_odd_tail())
+        ? build_attn_odd_tail(*this, mctx_cur, q, kq_mask, sinks, v_mla, kq_scale, il, inp->causal_prefix, !kv_rows && !kq_b)
+        : build_attn_mha(q, k, v, kq_b, kq_mask, kv_rows, sinks, v_mla, 0, kq_scale, il, nullptr, 0, inp->causal_prefix);
     cur = build_attn_scale_kv_output(ctx0, mctx_cur, cur, il);
     cb(cur, "kqv_out", il);
 
@@ -3991,11 +4013,10 @@ static ggml_tensor * build_attn_iswa_impl(
         ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il));
     }
 
-    ggml_tensor * q = q_cur;
-    ggml_tensor * k = use_kv_cur ? k_cur : mctx_cur->get_k(ctx0, il);
-    ggml_tensor * v = use_kv_cur ? v_cur : mctx_cur->get_v(ctx0, il);
-
-    ggml_tensor * cur = gctx.build_attn_mha(q, k, v, kq_b, kq_mask, kv_rows, sinks, v_mla, 0, kq_scale, il, nullptr, 0, false, bias_table, bias_indices);
+    ggml_tensor * cur = (!use_kv_cur && mctx_cur->has_odd_tail())
+        ? build_attn_odd_tail(gctx, mctx_cur, q_cur, kq_mask, sinks, v_mla, kq_scale, il, false, !kv_rows && !kq_b && !bias_table && !bias_indices)
+        : gctx.build_attn_mha(q_cur, use_kv_cur ? k_cur : mctx_cur->get_k(ctx0, il), use_kv_cur ? v_cur : mctx_cur->get_v(ctx0, il),
+                kq_b, kq_mask, kv_rows, sinks, v_mla, 0, kq_scale, il, nullptr, 0, false, bias_table, bias_indices);
     cur = build_attn_scale_kv_output(ctx0, mctx_cur, cur, il);
     gctx.cb(cur, "kqv_out", il);
 

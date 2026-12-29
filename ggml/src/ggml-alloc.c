@@ -506,7 +506,7 @@ struct node_alloc {
     struct tensor_alloc src[GGML_MAX_SRC];
 };
 
-#define GGML_GALLOCR_MAX_PLANS 6
+#define GGML_GALLOCR_MAX_PLANS 16
 
 struct gallocr_plan {
     int32_t * sig;
